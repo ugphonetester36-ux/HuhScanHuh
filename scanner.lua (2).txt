@@ -1,0 +1,778 @@
+--[[
+  ═══════════════════════════════════════════════════════════════════════════
+  BLOX FRUITS · FRUIT SCANNER  (recon tool for a future FE fruit spawner)
+  ═══════════════════════════════════════════════════════════════════════════
+  WHAT IT DOES
+    1. Remote map      - every RemoteEvent / RemoteFunction the client can
+                         see (ReplicatedStorage + ReplicatedFirst), with
+                         fruit/item related ones flagged ★
+    2. Container map   - top-level folders of ReplicatedStorage /
+                         ReplicatedFirst / workspace (the game's structure)
+    3. Fruit scan      - any instance in workspace whose name matches a
+                         known fruit (or contains "fruit"), with its children
+                         (values often hold the fruit id / rarity)
+    4. Inventory scan  - tools in Backpack / Character, fruit ones flagged
+    5. Live monitor    - logs fruit spawns & new remotes while you play
+    6. Remote spy      - hooks FireServer/InvokeServer and logs every
+                         keyword-matched remote fire WITH its arguments.
+                         Turn this on and PICK UP A FRUIT: the log will show
+                         the exact remote + args the client sends - that
+                         payload is the blueprint for the spawner.
+    7. Report          - everything above as JSON: saved to
+                         bf_scan_report.json and copyable to clipboard, so
+                         you can paste the results back and we build the
+                         spawner/copier from real data.
+
+  HOW TO USE
+    - execute, the window appears (toggle window: B)
+    - "scan all" runs on load and on demand
+    - enable "remote spy", then walk around / pick up a fruit / open a shop
+    - "copy report" -> paste it back -> we build the FE spawner next
+
+  NOTES
+    - client-side read-only until you enable the spy hook
+    - re-executing is safe (previous instance unloads itself first)
+--]]
+
+-- ═══════════════════════════════════════════════════════════════ safe boot
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+if genv.__BF_SCANNER_UNLOAD__ then
+    pcall(genv.__BF_SCANNER_UNLOAD__)
+end
+
+local PlayersService    = game:GetService("Players")
+local UserInputService  = game:GetService("UserInputService")
+local HttpService       = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst   = game:GetService("ReplicatedFirst")
+local LocalPlayer       = PlayersService.LocalPlayer
+
+-- ═══════════════════════════════════════════════════════════════ config
+local TOGGLE_KEY = Enum.KeyCode.B
+
+-- known fruit names (substring match; unknown new fruits still get caught
+-- by the generic "fruit" name check)
+local FRUITS = {
+    "kilo", "spin", "chop", "spring", "bomb", "smoke", "spike", "flame",
+    "ice", "sand", "dark", "light", "rubber", "barrier", "ghost", "magma",
+    "door", "rumble", "paw", "buddha", "love", "spider", "sound",
+    "phoenix", "gravity", "dough", "shadow", "venom", "control", "spirit",
+    "dragon", "leopard", "kitsune", "yeti",
+}
+
+-- remotes whose name matches one of these get flagged / spied
+local KEYWORDS = {
+    "fruit", "item", "pickup", "pick", "drop", "inventory", "equip",
+    "trade", "storage", "shop", "buy", "give", "take", "reward",
+    "collect", "backpack", "store", "slot", "hotbar", "consume", "eat",
+    "roll", "gacha", "spin", "dealer", "secret", "cave", "blessing",
+    "miracle", "random",
+}
+-- never log these even if keyword-matched (pure noise)
+local NOISE = {
+    "heartbeat", "ping", "time", "camera", "replication", "movement",
+    "updateposition", "input", "chatted", "position", "teleport",
+}
+
+-- ═══════════════════════════════════════════════════════════════ state
+local connections = {}
+local gui, oldNC = nil, nil
+local logBuffer = {}
+local logPane, logList, statusLbl
+local LOGTS = 12   -- bumped for touch devices once the GUI knows
+local logLabels = {}
+local state = { monitor = false, spy = false, kwonly = true }
+
+local report = {
+    generated = "", executor = "",
+    remotes = {}, containers = {}, fruits = {}, inventory = {},
+    spy_captures = {}, log_tail = {},
+}
+
+-- forward declarations (GUI is built before the scan functions exist)
+local scanAll, saveReport, clearLog, setMonitor, setSpy, setKwOnly
+
+local function connect(sig, fn)
+    local ok, c = pcall(function() return sig:Connect(fn) end)
+    if ok and c then table.insert(connections, c) end
+end
+
+-- ═════════════════════════════════════════════════════════ helpers
+local function pathOf(inst)
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    local parts = {}
+    local cur = inst
+    while cur ~= nil and cur ~= game do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+local function trunc(s, n)
+    s = tostring(s)
+    if #s > n then return string.sub(s, 1, n) .. "..." end
+    return s
+end
+
+local function ser(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "string" then
+        return '"' .. trunc(v, 48) .. '"'
+    elseif t == "number" or t == "boolean" then
+        return tostring(v)
+    elseif t == "nil" then
+        return "nil"
+    elseif t == "Instance" then
+        return "<" .. trunc(pathOf(v), 70) .. ">"
+    elseif t == "Vector3" then
+        return string.format("(%.1f, %.1f, %.1f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return string.format("CF(%.1f, %.1f, %.1f)", p.X, p.Y, p.Z)
+    elseif t == "table" then
+        if depth >= 2 then return "{...}" end
+        local out, n = {}, 0
+        for k, val in pairs(v) do
+            n = n + 1
+            if n > 8 then table.insert(out, "...") break end
+            local ks = (type(k) == "string") and k or ("[" .. tostring(k) .. "]")
+            table.insert(out, ks .. "=" .. ser(val, depth + 1))
+        end
+        return "{" .. table.concat(out, ", ") .. "}"
+    end
+    return trunc(v, 48)
+end
+
+-- fruit item check tuned to Blox Fruits' real structure: actual fruits are
+-- Tools/Models whose name contains the word "Fruit" (e.g. "Rocket Fruit").
+-- Map meshes are named "Bloxfruits_Sewer2_Cube.228" (brand prefix in every
+-- asset name), so anything under Map/NPCs/_WorldOrigin, inside a Meshes
+-- folder, or with the Bloxfruits_ asset prefix is rejected.
+local function isFruitItem(inst)
+    if not (inst:IsA("Tool") or inst:IsA("Model")) then return false end
+    if string.find(inst.Name, "Fruit", 1, true) == nil then return false end
+    if string.sub(inst.Name, 1, 10) == "Bloxfruits_"
+        or string.sub(inst.Name, 1, 10) == "bloxfruits_" then
+        return false
+    end
+    local p = pathOf(inst)
+    if string.find(p, ".Meshes.", 1, true) then return false end
+    if string.sub(p, 1, 14) == "Workspace.Map." then return false end
+    if string.sub(p, 1, 15) == "Workspace.NPCs." then return false end
+    if string.sub(p, 1, 22) == "Workspace._WorldOrigin." then return false end
+    return true
+end
+
+local function keywordHit(name)
+    local n = string.lower(name)
+    for _, nw in ipairs(NOISE) do
+        if string.find(n, nw, 1, true) then return false end
+    end
+    for _, kw in ipairs(KEYWORDS) do
+        if string.find(n, kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function childrenSummary(inst, max)
+    local out, n = {}, 0
+    for _, c in ipairs(inst:GetChildren()) do
+        n = n + 1
+        if n > (max or 12) then table.insert(out, "...") break end
+        local extra = ""
+        if c:IsA("ValueBase") then
+            extra = " = " .. trunc(tostring(c.Value), 24)
+        end
+        table.insert(out, c.Name .. " (" .. c.ClassName .. ")" .. extra)
+    end
+    return table.concat(out, ", ")
+end
+
+-- ═══════════════════════════════════════════════════ log + GUI
+local BG, BG_LIGHT = Color3.fromRGB(18, 18, 22), Color3.fromRGB(28, 28, 34)
+local OUTLINE, TEXT, TEXT_DIM = Color3.fromRGB(48, 48, 58), Color3.fromRGB(235, 235, 235), Color3.fromRGB(150, 150, 158)
+local ACCENT, GOOD, WARN = Color3.fromRGB(255, 120, 60), Color3.fromRGB(90, 220, 120), Color3.fromRGB(230, 200, 80)
+
+local function log(msg, color)
+    -- timestamp every line (server-synced clock when available) so the
+    -- report shows what arrived BEFORE vs AFTER your roll click
+    local ts = os.clock()
+    pcall(function() ts = workspace:GetServerTimeNow() end)
+    msg = string.format("[%011.2f] ", ts) .. msg
+    print("[bf scan] " .. msg)
+    table.insert(logBuffer, msg)
+    if #logBuffer > 2000 then table.remove(logBuffer, 1) end
+    if logList ~= nil then
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Size = UDim2.new(1, -8, 0, 0)
+        lbl.AutomaticSize = Enum.AutomaticSize.Y
+        lbl.Font = Enum.Font.Code
+        lbl.TextSize = LOGTS
+        lbl.TextWrapped = true
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextYAlignment = Enum.TextYAlignment.Top
+        lbl.TextColor3 = color or TEXT_DIM
+        lbl.Text = msg
+        lbl.LayoutOrder = #logLabels + 1
+        lbl.Parent = logList
+        table.insert(logLabels, lbl)
+        if #logLabels > 300 then
+            local old = table.remove(logLabels, 1)
+            pcall(function() old:Destroy() end)
+        end
+        task.defer(function()
+            if logPane then
+                logPane.CanvasPosition = Vector2.new(0,
+                    math.max(logPane.AbsoluteCanvasSize.Y - logPane.AbsoluteSize.Y, 0))
+            end
+        end)
+    end
+end
+
+do
+    gui = Instance.new("ScreenGui")
+    gui.Name = "BFScanner"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999999
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+    end)
+    if (not ok or gui.Parent == nil) and LocalPlayer:FindFirstChild("PlayerGui") then
+        gui.Parent = LocalPlayer.PlayerGui
+    end
+
+    -- ═══ responsive sizing (mobile first) ═════════════════════════════
+    local isTouch = UserInputService.TouchEnabled
+    LOGTS = isTouch and 13 or 12
+
+    local main = Instance.new("Frame")
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    main.BackgroundColor3 = BG
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 6)
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color = OUTLINE
+    stroke.Thickness = 1
+
+    local TOPH = isTouch and 40 or 32
+    local BTNH = isTouch and 38 or 26
+    local controls = nil
+    local grid = nil
+
+    local function refit()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(640, 360)
+        local w = math.clamp(math.floor(vp.X) - 20, 420, 640)
+        local h = math.clamp(math.floor(vp.Y) - 20, 300, 430)
+        main.Size = UDim2.fromOffset(w, h)
+        local cols = (w >= 560) and 3 or 2
+        if grid then
+            grid.CellSize = UDim2.new(1 / cols, -6, 0, BTNH)
+            grid.CellPadding = UDim2.fromOffset(6, 6)
+        end
+        local rows = math.ceil(6 / cols)
+        local ctlH = rows * (BTNH + 6) + 6
+        if controls then
+            controls.Size = UDim2.new(1, -16, 0, ctlH)
+        end
+        if logPane then
+            logPane.Position = UDim2.fromOffset(8, TOPH + 8 + ctlH)
+            logPane.Size = UDim2.new(1, -16, 1, -(TOPH + 16 + ctlH + 26))
+        end
+    end
+    refit()
+    pcall(function()
+        workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(refit)
+    end)
+
+    -- top bar: drag + title + close (touch-sized targets) -----------------
+    local topbar = Instance.new("Frame")
+    topbar.Size = UDim2.new(1, 0, 0, TOPH)
+    topbar.BackgroundColor3 = BG_LIGHT
+    topbar.BorderSizePixel = 0
+    topbar.Parent = main
+    Instance.new("UICorner", topbar).CornerRadius = UDim.new(0, 6)
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(10, 0)
+    title.Size = UDim2.new(1, -70, 1, 0)
+    title.Font = Enum.Font.Code
+    title.TextSize = isTouch and 15 or 14
+    title.TextColor3 = TEXT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = isTouch and "Blox Fruits · scanner" or "Blox Fruits · fruit scanner  [B]"
+    title.Parent = topbar
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+    closeBtn.Position = UDim2.new(1, -8, 0.5, 0)
+    closeBtn.Size = UDim2.fromOffset(isTouch and 34 or 24, isTouch and 30 or 20)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
+    closeBtn.TextColor3 = TEXT
+    closeBtn.Font = Enum.Font.Code
+    closeBtn.TextSize = isTouch and 14 or 12
+    closeBtn.Text = "X"
+    closeBtn.AutoButtonColor = false
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = topbar
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+    closeBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = main.Position
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.AnchorPoint = Vector2.new(0, 0)
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    connect(UserInputService.InputBegan, function(input, processed)
+        if not processed and input.KeyCode == TOGGLE_KEY then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    -- control grid (2-3 columns, wraps automatically) ----------------------
+    controls = Instance.new("Frame")
+    controls.Position = UDim2.fromOffset(8, TOPH + 8)
+    controls.Size = UDim2.new(1, -16, 0, 2 * (BTNH + 6) + 6)
+    controls.BackgroundTransparency = 1
+    controls.Parent = main
+    grid = Instance.new("UIGridLayout", controls)
+    grid.CellSize = UDim2.new(1 / 3, -6, 0, BTNH)
+    grid.CellPadding = UDim2.fromOffset(6, 6)
+    grid.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local order = 0
+    local function nextOrd() order = order + 1 return order end
+
+    local function mkBtn(text, fn)
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = BG_LIGHT
+        b.TextColor3 = TEXT
+        b.Font = Enum.Font.Code
+        b.TextSize = isTouch and 13 or 12
+        b.Text = text
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.LayoutOrder = nextOrd()
+        b.Parent = controls
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        b.MouseButton1Click:Connect(function()
+            pcall(fn)
+        end)
+        return b
+    end
+
+    local function mkToggle(text, default, onChange)
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = BG_LIGHT
+        b.TextColor3 = TEXT_DIM
+        b.Font = Enum.Font.Code
+        b.TextSize = isTouch and 13 or 12
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.LayoutOrder = nextOrd()
+        b.Parent = controls
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        local on = default
+        local function render()
+            b.Text = text .. ": " .. (on and "ON" or "off")
+            b.TextColor3 = on and GOOD or TEXT_DIM
+        end
+        b.MouseButton1Click:Connect(function()
+            on = not on
+            render()
+            pcall(onChange, on)
+        end)
+        render()
+        return b
+    end
+
+    mkBtn("scan all", function() scanAll() end)
+    mkBtn("copy report", function() saveReport() end)
+    mkBtn("clear log", function() clearLog() end)
+    mkToggle("live monitor", false, function(v) setMonitor(v) end)
+    mkToggle("remote spy", false, function(v) setSpy(v) end)
+    mkToggle("keyword only", true, function(v) setKwOnly(v) end)
+
+    -- log pane ---------------------------------------------------------------
+    logPane = Instance.new("ScrollingFrame")
+    logPane.Position = UDim2.fromOffset(8, TOPH + 8 + 2 * (BTNH + 6) + 6)
+    logPane.Size = UDim2.new(1, -16, 1, -(TOPH + 16 + 2 * (BTNH + 6) + 6 + 26))
+    logPane.BackgroundColor3 = BG_LIGHT
+    logPane.BorderSizePixel = 0
+    logPane.ScrollBarThickness = isTouch and 8 or 4
+    logPane.CanvasSize = UDim2.new(0, 0, 0, 0)
+    logPane.Parent = main
+    Instance.new("UICorner", logPane).CornerRadius = UDim.new(0, 4)
+    local pad = Instance.new("UIPadding", logPane)
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.PaddingTop = UDim.new(0, 4)
+    pad.PaddingBottom = UDim.new(0, 4)
+    logList = Instance.new("Frame")
+    logList.BackgroundTransparency = 1
+    logList.Size = UDim2.new(1, 0, 1, 0)
+    logList.Parent = logPane
+    local ll = Instance.new("UIListLayout", logList)
+    ll.Padding = UDim.new(0, 2)
+    ll.SortOrder = Enum.SortOrder.LayoutOrder
+
+    statusLbl = Instance.new("TextLabel")
+    statusLbl.Position = UDim2.new(0, 10, 1, -24)
+    statusLbl.Size = UDim2.new(1, -20, 0, 20)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Font = Enum.Font.Code
+    statusLbl.TextSize = 12
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.TextColor3 = TEXT_DIM
+    statusLbl.Text = "idle"
+    statusLbl.Parent = main
+
+    refit()
+
+    -- floating show/hide chip (touch devices have no keyboard for B)
+    if isTouch then
+        local chip = Instance.new("TextButton")
+        chip.AnchorPoint = Vector2.new(1, 1)
+        chip.Position = UDim2.new(1, -12, 1, -12)
+        chip.Size = UDim2.fromOffset(52, 52)
+        chip.BackgroundColor3 = ACCENT
+        chip.TextColor3 = Color3.fromRGB(18, 18, 22)
+        chip.Font = Enum.Font.Code
+        chip.TextSize = 18
+        chip.Text = "BF"
+        chip.AutoButtonColor = true
+        chip.BorderSizePixel = 0
+        chip.ZIndex = 5
+        chip.Parent = gui
+        Instance.new("UICorner", chip).CornerRadius = UDim.new(1, 0)
+        chip.MouseButton1Click:Connect(function()
+            main.Visible = not main.Visible
+        end)
+    end
+end
+
+-- ═════════════════════════════════════════════════════ scans
+local function scanContainers()
+    report.containers = {}
+    for _, root in ipairs({ ReplicatedStorage, ReplicatedFirst, workspace }) do
+        local names = {}
+        pcall(function()
+            for _, c in ipairs(root:GetChildren()) do
+                table.insert(names, c.Name .. " (" .. c.ClassName .. ")")
+            end
+        end)
+        report.containers[root.Name] = names
+        log(root.Name .. " children: " .. trunc(table.concat(names, ", "), 300))
+    end
+end
+
+local function scanRemotes()
+    local n, hits = 0, 0
+    report.remotes = {}
+    for _, root in ipairs({ ReplicatedStorage, ReplicatedFirst }) do
+        pcall(function()
+            for _, d in ipairs(root:GetDescendants()) do
+                local cn = d.ClassName
+                if cn == "RemoteEvent" or cn == "RemoteFunction" or cn == "UnreliableRemoteEvent" then
+                    n = n + 1
+                    local kw = keywordHit(d.Name)
+                    if kw then
+                        hits = hits + 1
+                        log("* " .. cn .. "  " .. pathOf(d), WARN)
+                    end
+                    table.insert(report.remotes, { path = pathOf(d), class = cn, keyword = kw })
+                end
+            end
+        end)
+    end
+    log(string.format("remotes: %d total, %d fruit/item-related (marked *; full list in report)", n, hits), TEXT)
+    return n, hits
+end
+
+local function scanFruits()
+    report.fruits = {}
+    local found = 0
+    pcall(function()
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if isFruitItem(d) then
+                found = found + 1
+                local entry = { path = pathOf(d), class = d.ClassName, children = childrenSummary(d) }
+                table.insert(report.fruits, entry)
+                log("FRUIT  " .. entry.path .. "  [" .. entry.children .. "]", ACCENT)
+            end
+        end
+    end)
+    log("fruit-like instances in workspace: " .. found, TEXT)
+    return found
+end
+
+local function scanInventory()
+    report.inventory = {}
+    local n = 0
+    pcall(function()
+        local backpack = LocalPlayer:FindFirstChild("Backpack")
+        local char = LocalPlayer.Character
+        for _, holder in ipairs({ backpack, char }) do
+            if holder then
+                for _, t in ipairs(holder:GetChildren()) do
+                    if t:IsA("Tool") then
+                        n = n + 1
+                        local fruit = string.find(t.Name, "Fruit", 1, true) ~= nil
+                        table.insert(report.inventory, {
+                            where = holder.Name, tool = t.Name, fruit = fruit,
+                            children = childrenSummary(t),
+                        })
+                        log("TOOL   " .. holder.Name .. "/" .. t.Name .. (fruit and "  *FRUIT" or "") ..
+                            "  [" .. trunc(childrenSummary(t), 120) .. "]", fruit and ACCENT or TEXT_DIM)
+                    end
+                end
+            end
+        end
+    end)
+    log("tools held/backpack: " .. n, TEXT)
+    return n
+end
+
+scanAll = function()
+    statusLbl.Text = "scanning..."
+    log("--- full scan ----------------------------------------", TEXT)
+    scanContainers()
+    scanRemotes()
+    scanFruits()
+    scanInventory()
+    log("--- scan complete: [copy report] and paste it back ---", TEXT)
+    statusLbl.Text = string.format("remotes %d · fruits %d · tools %d",
+        #report.remotes, #report.fruits, #report.inventory)
+end
+
+-- ═════════════════════════════════════════════════════ live monitor
+local lastSpawn = {}
+
+connect(workspace.DescendantAdded, function(d)
+    if not state.monitor then return end
+    if isFruitItem(d) then
+        local p = pathOf(d)
+        local now = os.clock()
+        if lastSpawn[p] == nil or now - (lastSpawn[p] or 0) > 5 then
+            lastSpawn[p] = now
+            log("SPAWN  " .. p .. "  [" .. childrenSummary(d) .. "]", ACCENT)
+        end
+    end
+end)
+connect(ReplicatedStorage.DescendantAdded, function(d)
+    if not state.monitor then return end
+    local cn = d.ClassName
+    if cn == "RemoteEvent" or cn == "RemoteFunction" or cn == "UnreliableRemoteEvent" then
+        log("NEW REMOTE  " .. cn .. "  " .. pathOf(d), WARN)
+    end
+end)
+
+-- ═══ server -> client taps ═════════════════════════════════════════════
+-- a plain OnClientEvent listener receives EVERYTHING the server fires to
+-- this client, with timestamps. This is the predictor verdict: if
+-- PrepClientSpin / GachaNetworkRE deliver the fruit BEFORE the spin
+-- animation finishes, the result is early-revealed and a predictor is
+-- buildable; if nothing arrives until the reveal, the RNG is sealed.
+local TAPS = {
+    { "Modules", "Net", "RE/PrepClientSpin" },
+    { "Modules", "Net", "RE/GachaNetworkRE" },
+    { "Modules", "Net", "RE/SpinGacha" },
+    { "Modules", "Net", "RE/OnItemValueChanged" },
+    { "Modules", "Net", "RE/ShopNetwork" },
+    { "Modules", "Net", "RE/BannerItemRE" },
+    { "Remotes", "TradeEvent" },
+}
+task.spawn(function()
+    for _ = 1, 30 do
+        if ReplicatedStorage:FindFirstChild("Modules") then break end
+        task.wait(1)
+    end
+    for _, seg in ipairs(TAPS) do
+        pcall(function()
+            local cur = ReplicatedStorage
+            for i = 1, #seg - 1 do
+                cur = cur:FindFirstChild(seg[i])
+                if cur == nil then return end
+            end
+            local remote = cur:FindFirstChild(seg[#seg])
+            if remote == nil then return end
+            connect(remote.OnClientEvent, function(...)
+                local a = { ... }
+                local parts = {}
+                for i = 1, math.min(#a, 6) do
+                    table.insert(parts, ser(a[i]))
+                end
+                log("[TAP] " .. pathOf(remote) .. " -> (" .. table.concat(parts, ", ") .. ")", ACCENT)
+            end)
+            log("tap armed: " .. pathOf(remote), GOOD)
+        end)
+    end
+end)
+
+-- pickup correlator: new tool in the character (fruit pickup / gacha grant)
+-- is timestamped so it can be matched against the spy/tap lines around it
+local function watchCharTools(char)
+    connect(char.ChildAdded, function(c)
+        if c:IsA("Tool") then
+            log("[TOOL+] character gained tool: " .. c.Name, ACCENT)
+        end
+    end)
+end
+connect(LocalPlayer.CharacterAdded, watchCharTools)
+if LocalPlayer.Character then
+    watchCharTools(LocalPlayer.Character)
+end
+
+setMonitor = function(on)
+    state.monitor = on
+    if on then
+        log("live monitor: watching for fruit spawns / new remotes", GOOD)
+    else
+        log("live monitor: off", TEXT_DIM)
+    end
+end
+
+-- ═════════════════════════════════════════════════════ remote spy
+setSpy = function(on)
+    state.spy = on
+    if on and oldNC == nil then
+        if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+            log("remote spy: this executor has no hookmetamethod - unavailable", WARN)
+            state.spy = false
+            return
+        end
+        local ok = pcall(function()
+            oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+                local method = getnamecallmethod()
+                if state.spy and (method == "FireServer" or method == "InvokeServer") then
+                    local matched = (not state.kwonly) or keywordHit(self.Name) or isWatchlist(self.Name)
+                    if matched then
+                        local a = { ... }
+                        local parts = {}
+                        for i = 1, math.min(#a, 6) do
+                            table.insert(parts, ser(a[i]))
+                        end
+                        local line = "[SPY] " .. pathOf(self) .. ":" .. method ..
+                            "(" .. table.concat(parts, ", ") .. ")"
+                        log(line, WARN)
+                        table.insert(report.spy_captures, line)
+                        if #report.spy_captures > 200 then table.remove(report.spy_captures, 1) end
+                        if method == "InvokeServer" then
+                            -- RemoteFunctions ANSWER: capture what the server
+                            -- returns too (e.g. RequestFruitStockForecast data)
+                            local results = table.pack(oldNC(self, ...))
+                            local rline = "[SPY<-] " .. pathOf(self) .. " returned " .. ser(results[1])
+                            log(rline, WARN)
+                            table.insert(report.spy_captures, rline)
+                            return table.unpack(results, 1, results.n)
+                        end
+                    end
+                end
+                return oldNC(self, ...)
+            end)
+        end)
+        if ok then
+            log("remote spy: ON - pick up a fruit / open shops / trade to capture payloads", GOOD)
+        else
+            oldNC = nil
+            state.spy = false
+            log("remote spy: hook failed", WARN)
+        end
+    elseif on then
+        log("remote spy: ON (already hooked)", GOOD)
+    else
+        log("remote spy: off (hook stays installed, just disabled)", TEXT_DIM)
+    end
+end
+
+setKwOnly = function(on)
+    state.kwonly = on
+    log("keyword-only filter: " .. (on and "ON (fruit/item remotes only)" or "OFF (logs everything - spammy!)"),
+        on and GOOD or WARN)
+end
+
+-- ═════════════════════════════════════════════════════ report
+local function buildReport()
+    pcall(function()
+        report.executor = (type(identifyexecutor) == "function" and identifyexecutor()) or "unknown"
+    end)
+    pcall(function() report.generated = os.date("%Y-%m-%d %H:%M:%S") end)
+    report.log_tail = {}
+    for i = math.max(1, #logBuffer - 200), #logBuffer do
+        table.insert(report.log_tail, logBuffer[i])
+    end
+    return HttpService:JSONEncode(report)
+end
+
+saveReport = function()
+    local json = buildReport()
+    local n = #json
+    pcall(function()
+        if writefile then writefile("bf_scan_report.json", json) end
+    end)
+    pcall(function()
+        if setclipboard then setclipboard(json) end
+    end)
+    local where = {}
+    if writefile then table.insert(where, "bf_scan_report.json") end
+    if setclipboard then table.insert(where, "clipboard") end
+    log("report built (" .. n .. " chars) -> " ..
+        (#where > 0 and table.concat(where, " + ") or "console only (no writefile/setclipboard)"), GOOD)
+    if not setclipboard then print(json) end
+    return json
+end
+
+clearLog = function()
+    for _, l in ipairs(logLabels) do pcall(function() l:Destroy() end) end
+    logLabels = {}
+    log("log cleared", TEXT_DIM)
+end
+
+-- ═════════════════════════════════════════════════════ initial run
+log("Blox Fruits fruit scanner loaded - toggle window with B", GOOD)
+log("gacha taps armed automatically (server->client), spy needs switching on", TEXT)
+log("steps: remote spy ON -> stand at the gacha dealer -> wait 5s WITHOUT", TEXT)
+log("clicking -> roll ONCE -> pick up / eat / trade a fruit -> copy report", TEXT)
+task.defer(function()
+    pcall(scanAll)
+end)
+
+-- ═════════════════════════════════════════════════════ unload
+genv.__BF_SCANNER_UNLOAD__ = function()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    connections = {}
+    if oldNC ~= nil then
+        pcall(function() hookmetamethod(game, "__namecall", oldNC) end)
+        oldNC = nil
+    end
+    pcall(function() gui:Destroy() end)
+end
